@@ -1,527 +1,227 @@
-import os
+"""
+Bu projeyi OpenAI Whisper ile aynı FLEURS (tr_tr) kayıtlarında karşılaştırır.
+
+    python benchmark.py                 # test bölümünün tamamı
+    python benchmark.py --samples 100   # hızlı deneme
+    python benchmark.py --beam 16       # farklı beam genişliği
+
+Bizim sistem, mikrofondakiyle aynı yoldan (stream) ölçülür. Çıktılar:
+benchmark_raw_results.csv, benchmark_results.md, benchmark_charts.png
+"""
+
+import argparse
+import csv
 import gc
-import time
 import re
-import warnings
+import time
 
-import torch
 import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-import jiwer
-from num2words import num2words
-from datasets import load_dataset, Audio
-import whisper
-import pynvml
-import psutil
 
-# NVML başlat (GPU donanım seviyesi metrikler için)
-try:
-    pynvml.nvmlInit()
-    HAS_NVML = True
-    nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-except Exception:
-    HAS_NVML = False
+SR = 16000
+OURS, VANILLA = "trstt", "OpenAI Whisper"
+COLORS = {OURS: "#257de0", VANILLA: "#e8833a"}
 
-# Kendi modelimizden importlar
-from core import STTPipeline
-from config import STTConfig, BANKING_INITIAL_PROMPT
-from models import TranscriptionResult
 
-# Uyarıları gizle
-warnings.filterwarnings("ignore")
-os.environ["HF_HUB_DISABLE_EXPERIMENTAL_WARNING"] = "1"
+# num2words sayıları bitişik yazar (onyedi), kayıt metinleri ayrı (on yedi)
+NUMBER_WORDS = re.compile(
+    "sıfır|bir|iki|üç|dört|beş|altmış|altı|yedi|sekiz|dokuz|yirmi|otuz|kırk|elli|yetmiş"
+    "|seksen|doksan|yüz|bin|milyon|milyar|trilyon|on"
+)
 
-# Özel cache dizini (Benchmark bitince silinmesi kolay olsun diye)
-CACHE_DIR = "./benchmark_cache"
+
+def number_to_text(number: int) -> str:
+    from num2words import num2words
+
+    text = num2words(number, lang="tr")
+    words = NUMBER_WORDS.findall(text)
+    return " ".join(words) if "".join(words) == text.replace(" ", "") else text
 
 
 def normalize_text(text: str) -> str:
-    """Türkçe metin normalizasyonu: Küçük harf, noktalama temizliği ve sayıların okunuşa çevrilmesi."""
-    if not text:
-        return ""
-
-    # Küçük harfe çevir (Türkçe karakterleri dikkate alarak basit çevrim)
+    """Küçük harf, noktalama temizliği ve sayıların okunuşa çevrilmesi."""
     text = text.replace("I", "ı").replace("İ", "i").lower()
-
-    # Noktalama işaretlerini temizle
     text = re.sub(r"[^\w\s]", "", text)
-
-    # Sayıları metne çevir (num2words)
-    def replace_num(match):
-        num_str = match.group()
-        try:
-            return num2words(int(num_str), lang="tr")
-        except:
-            return num_str
-
-    text = re.sub(r"\b\d+\b", replace_num, text)
-
-    # Fazla boşlukları temizle
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    text = re.sub(r"\b\d+\b", lambda m: number_to_text(int(m.group())), text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
-def get_vram_usage():
-    """Donanım seviyesinde (NVML) veya PyTorch üzerinden GPU VRAM kullanımını MB cinsinden döndürür."""
-    if HAS_NVML:
-        try:
-            info = pynvml.nvmlDeviceGetMemoryInfo(nvml_handle)
-            return info.used / (1024 * 1024)
-        except Exception:
-            pass
-    if torch.cuda.is_available():
-        return torch.cuda.memory_allocated() / (1024 * 1024)
-    return 0
+def vram_mb() -> float:
+    """Ekran kartında o an kullanılan toplam bellek (MB)."""
+    import pynvml
+
+    pynvml.nvmlInit()
+    return pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(0)).used / 2**20
 
 
-def get_system_usage():
-    """CPU ve RAM kullanımını anlık olarak döndürür."""
-    cpu = psutil.cpu_percent(interval=None)
-    ram = psutil.virtual_memory().used / (1024 * 1024)
-    return cpu, ram
+def load_ours(beam: int):
+    from trstt import STT, TranscriptionStatus
 
+    stt = STT(beam_size=beam, live_preview=False)
 
-def clear_vram():
-    """VRAM'i ve RAM'i temizler."""
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-    time.sleep(2)  # Sistemin rahatlaması için kısa bir bekleme
-
-
-def run_benchmark(num_samples=None):
-    print("=== STT Benchmark Başlatılıyor ===")
-    print(
-        f"HuggingFace üzerinden Google FLEURS (tr_tr) indiriliyor (Cache: {CACHE_DIR})..."
-    )
-
-    # Veri setini yükle
-    try:
-        split_str = "test" if num_samples is None else f"test[:{num_samples}]"
-        dataset = load_dataset(
-            "google/fleurs",
-            "tr_tr",
-            split=split_str,
-            cache_dir=CACHE_DIR,
-            trust_remote_code=True,
-        )
-        dataset = dataset.cast_column("audio", Audio(sampling_rate=16000))
-        num_samples = len(dataset)
-    except Exception as e:
-        print(
-            f"Veri seti yüklenirken hata oluştu. HuggingFace token girilmiş mi? Hata: {e}"
-        )
-        return
-
-    results = []
-
-    # ---------------------------------------------------------
-    # 1. Aşama: Bizim Sistemimiz (Faster-Whisper tabanlı STTPipeline)
-    # ---------------------------------------------------------
-    print("\n[1/2] STTPipeline (Faster-Whisper Tabanlı) Yükleniyor...")
-    clear_vram()
-    config = STTConfig(
-        whisper_model="large-v3",
-        device="cuda" if torch.cuda.is_available() else "cpu",
-        compute_type="int8_float16" if torch.cuda.is_available() else "int8",
-        vad_filter=True,
-        beam_size=5,
-        use_ollama=False,
-        vad_min_silence_ms=250,
-        temperature=0.0,
-        condition_on_previous_text=False,
-    )
-
-    pipeline_results = []
-
-    def on_result(res: TranscriptionResult):
-        pipeline_results.append(res.text)
-
-    pipeline = STTPipeline(config=config, on_result=on_result)
-
-    # Baseline cpu metric
-    psutil.cpu_percent(interval=0.1)
-
-    try:
-        for idx, item in enumerate(dataset):
-            audio_array = item["audio"]["array"].astype(np.float32)
-            duration = len(audio_array) / 16000.0
-            reference_text = item["transcription"]
-            norm_ref = normalize_text(reference_text)
-
-            pipeline_results.clear()
-
-            if torch.cuda.is_available():
-                torch.cuda.reset_peak_memory_stats()
-
-            start_time = time.time()
-
-            segments, _ = pipeline._model.transcribe(
-                audio_array,
-                language=config.language,
-                beam_size=config.beam_size,
-                vad_filter=config.vad_filter,
-                initial_prompt=config.initial_prompt,
-                temperature=config.temperature,
-                condition_on_previous_text=config.condition_on_previous_text,
-            )
-
-            # Halüsinasyon filtresinden geçir
-            valid_segments, confidence = pipeline.halucination_filter.filter_segments(
-                segments
-            )
-            pred_text = " ".join([seg.text for seg in valid_segments]).strip()
-
-            from models import TranscriptionStatus
-
-            res_obj = pipeline.halucination_filter.build_result(
-                pred_text, valid_segments, confidence, 0
-            )
-
-            if res_obj.status in [
-                TranscriptionStatus.REJECTED,
-                TranscriptionStatus.SILENCE,
-            ]:
-                pred_text = ""
-            elif pred_text and config.use_ollama:
-                pred_text = pipeline._clean_filler_words(pred_text)
-
-            end_time = time.time()
-            process_time = end_time - start_time
-            norm_pred = normalize_text(pred_text)
-
-            wer = jiwer.wer(norm_ref, norm_pred) if norm_ref else 0
-            cer = jiwer.cer(norm_ref, norm_pred) if norm_ref else 0
-            rtf = process_time / duration
-
-            vram_peak = get_vram_usage()
-            cpu_usage, ram_usage = get_system_usage()
-
-            results.append(
-                {
-                    "Ses_ID": idx,
-                    "Model": "Faster Whisper (Bizim Sistem)",
-                    "Duration (s)": duration,
-                    "Process Time (s)": process_time,
-                    "WER (%)": wer * 100,
-                    "CER (%)": cer * 100,
-                    "RTF": rtf,
-                    "VRAM Peak (MB)": vram_peak,
-                    "CPU Usage (%)": cpu_usage,
-                    "RAM Usage (MB)": ram_usage,
-                    "Ref": norm_ref,
-                    "Pred": norm_pred,
-                }
-            )
-
-            if (idx + 1) % 10 == 0:
-                print(f"  -> Faster-Whisper: {idx + 1}/{num_samples} tamamlandı...")
-    except KeyboardInterrupt:
-        print(
-            "\n[UYARI] Benchmark yarıda kesildi! O ana kadar işlenen verilerle devam ediliyor..."
+    def transcribe(audio):
+        audio = np.concatenate([audio, np.zeros(2 * SR, np.float32)])  # konuşma sonu
+        blocks = (audio[i : i + SR // 10] for i in range(0, len(audio), SR // 10))
+        return " ".join(
+            r.text for r in stt.stream(blocks) if r.status != TranscriptionStatus.REJECTED
         )
 
-    print("STTPipeline bellekten siliniyor...")
-    del pipeline
-    clear_vram()
+    return transcribe
 
-    # ---------------------------------------------------------
-    # 2. Aşama: OpenAI Whisper (Vanilla)
-    # ---------------------------------------------------------
-    print("\n[2/2] OpenAI Whisper (Vanilla) Yükleniyor...")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    whisper_model = whisper.load_model("large-v3", device=device)
 
-    print(f"OpenAI Whisper ile {num_samples} adet ses işleniyor...")
-    try:
-        for idx, item in enumerate(dataset):
-            audio_array = item["audio"]["array"].astype(np.float32)
-            duration = len(audio_array) / 16000.0
-            reference_text = item["transcription"]
-            norm_ref = normalize_text(reference_text)
+def load_vanilla(beam: int):
+    import torch
+    import whisper
+    from trstt import STTConfig
 
-            if torch.cuda.is_available():
-                torch.cuda.reset_peak_memory_stats()
-            start_time = time.time()
+    # Whisper ağırlıkları float32 yükler ve 8 GB karta sığmaz. Karşılaştırma adil
+    # olsun diye float16'ya çevriliyor (LayerNorm, Whisper kodu gereği float32 kalır).
+    model = whisper.load_model("large-v3", device="cpu").half()
+    for module in model.modules():
+        if isinstance(module, torch.nn.LayerNorm):
+            module.float()
+    model = model.to("cuda")
 
-            # Normal whisper transcribe işlemi - faster_whisper configleri ile uyumlu
-            res = whisper_model.transcribe(
-                audio_array,
-                language="tr",
-                beam_size=config.beam_size,
-                initial_prompt=config.initial_prompt,
-                temperature=config.temperature,
-                condition_on_previous_text=config.condition_on_previous_text,
-                fp16=(device == "cuda"),
-            )
-            pred_text = res["text"]
+    config = STTConfig()
+    prompt = config.initial_prompt if config.use_initial_prompt else None
 
-            end_time = time.time()
-            process_time = end_time - start_time
-            norm_pred = normalize_text(pred_text)
+    def transcribe(audio):
+        return model.transcribe(
+            audio, language="tr", beam_size=beam, temperature=0.0, fp16=True,
+            condition_on_previous_text=False, initial_prompt=prompt,
+        )["text"]
 
-            wer = jiwer.wer(norm_ref, norm_pred) if norm_ref else 0
-            cer = jiwer.cer(norm_ref, norm_pred) if norm_ref else 0
-            rtf = process_time / duration
+    return transcribe
 
-            vram_peak = get_vram_usage()
-            cpu_usage, ram_usage = get_system_usage()
 
-            results.append(
-                {
-                    "Ses_ID": idx,
-                    "Model": "OpenAI Whisper (Vanilla)",
-                    "Duration (s)": duration,
-                    "Process Time (s)": process_time,
-                    "WER (%)": wer * 100,
-                    "CER (%)": cer * 100,
-                    "RTF": rtf,
-                    "VRAM Peak (MB)": vram_peak,
-                    "CPU Usage (%)": cpu_usage,
-                    "RAM Usage (MB)": ram_usage,
-                    "Ref": norm_ref,
-                    "Pred": norm_pred,
-                }
-            )
+def measure(name, load, dataset, beam):
+    print(f"\n{name} yükleniyor...")
+    baseline = vram_mb()
+    transcribe = load(beam)
+    transcribe(dataset[0]["audio"]["array"].astype(np.float32))  # ısınma, ölçülmez
 
-            if (idx + 1) % 10 == 0:
-                print(f"  -> Vanilla Whisper: {idx + 1}/{num_samples} tamamlandı...")
-    except KeyboardInterrupt:
-        print(
-            "\n[UYARI] Benchmark kullanıcı tarafından yarıda kesildi! Mevcut verilerle devam ediliyor..."
-        )
+    rows = []
+    for i, item in enumerate(dataset):
+        audio = item["audio"]["array"].astype(np.float32)
+        start = time.perf_counter()
+        text = transcribe(audio)
+        rows.append({
+            "model": name,
+            "id": i,
+            "duration_s": len(audio) / SR,
+            "process_s": time.perf_counter() - start,
+            "vram_mb": vram_mb() - baseline,
+            "ref": normalize_text(item["transcription"]),
+            "pred": normalize_text(text),
+        })
+        if (i + 1) % 10 == 0:
+            print(f"  {i + 1}/{len(dataset)}")
+    return rows
 
-    print("OpenAI Whisper bellekten siliniyor...")
-    del whisper_model
-    clear_vram()
 
-    # ---------------------------------------------------------
-    # 3. Sonuçların Analizi ve Görselleştirme
-    # ---------------------------------------------------------
-    df = pd.DataFrame(results)
+def summarize(rows):
+    import jiwer
 
-    # Ortalamaları hesapla
-    summary = (
-        df.groupby("Model")
-        .agg(
-            {
-                "WER (%)": ["mean", "std"],
-                "CER (%)": ["mean", "std"],
-                "RTF": ["mean", "std"],
-                "Process Time (s)": ["mean", "max"],
-                "VRAM Peak (MB)": ["mean", "max"],
-                "CPU Usage (%)": "mean",
-                "RAM Usage (MB)": "mean",
-            }
-        )
-        .round(3)
-    )
-
-    # Çoklu sütun indekslerini düzleştir
-    summary.columns = [
-        "_".join(col) if isinstance(col, tuple) else col
-        for col in summary.columns.values
-    ]
-    summary = summary.reset_index()
-
-    print("\n====== BENCHMARK ÖZET TABLOSU ======")
-    from tabulate import tabulate
-
-    print(tabulate(summary, headers="keys", tablefmt="grid"))
-
-    # CSV olarak kaydet
-    df.to_csv("benchmark_raw_results.csv", index=False)
-    summary.to_csv("benchmark_summary.csv", index=False)
-
-    # Görselleştirme (Araştırma Standardında)
-    print("\nAraştırma kalitesinde grafikler ve tablolar çiziliyor...")
-
-    sns.set_theme(style="whitegrid", context="paper", font_scale=1.2)
-    fig = plt.figure(figsize=(24, 18))
-    fig.suptitle(
-        "Faster-Whisper vs Vanilla Whisper STT Performans ve Donanım Analizi",
-        fontsize=24,
-        fontweight="bold",
-        y=0.97,
-    )
-
-    # Grid spesifikasyonları: 3 satır x 3 sütun
-    gs = fig.add_gridspec(3, 3, hspace=0.35, wspace=0.25)
-
-    palette = {
-        "Faster Whisper (Bizim Sistem)": "#2E86AB",
-        "OpenAI Whisper (Vanilla)": "#D64045",
+    refs, preds = [r["ref"] for r in rows], [r["pred"] for r in rows]
+    times = [r["process_s"] for r in rows]
+    return {
+        "Kayıt sayısı": len(rows),
+        "WER (%)": jiwer.wer(refs, preds) * 100,
+        "CER (%)": jiwer.cer(refs, preds) * 100,
+        "Boş dönen kayıt": sum(not p for p in preds),
+        "RTF": sum(times) / sum(r["duration_s"] for r in rows),
+        "Ortalama süre (sn)": float(np.mean(times)),
+        "p95 süre (sn)": float(np.percentile(times, 95)),
+        "VRAM (MB)": max(r["vram_mb"] for r in rows),
     }
 
-    # 1. WER (Word Error Rate)
-    ax1 = fig.add_subplot(gs[0, 0])
-    sns.barplot(
-        data=df,
-        x="Model",
-        y="WER (%)",
-        ax=ax1,
-        errorbar="sd",
-        capsize=0.1,
-        palette=palette,
-    )
-    ax1.set_title("Ortalama WER (%) (Düşük Daha İyi)", fontweight="bold")
-    ax1.set_ylabel("WER (%)")
 
-    # 2. Ortalama İşlem Süresi
-    ax2 = fig.add_subplot(gs[0, 1])
-    sns.barplot(
-        data=df,
-        x="Model",
-        y="Process Time (s)",
-        ax=ax2,
-        errorbar="sd",
-        capsize=0.1,
-        palette=palette,
-    )
-    ax2.set_title("Ortalama İşlem Süresi (Düşük Daha İyi)", fontweight="bold")
-    ax2.set_ylabel("Süre (sn)")
+def write_table(summary, path="benchmark_results.md"):
+    def fmt(v):
+        return str(v) if isinstance(v, int) else f"{v:.0f}" if v >= 100 else f"{v:.2f}"
 
-    # 3. Ortalama RTF
-    ax3 = fig.add_subplot(gs[0, 2])
-    sns.barplot(
-        data=df, x="Model", y="RTF", ax=ax3, errorbar="sd", capsize=0.1, palette=palette
-    )
-    ax3.set_title("Ortalama Real-Time Factor (RTF)", fontweight="bold")
-    ax3.set_ylabel("RTF")
+    lines = ["| | " + " | ".join(summary) + " |", "|---" * (len(summary) + 1) + "|"]
+    for key in summary[OURS]:
+        lines.append(f"| {key} | " + " | ".join(fmt(s[key]) for s in summary.values()) + " |")
+    table = "\n".join(lines) + "\n"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(table)
+    print("\n" + table)
 
-    # 4. Süreç Uzadıkça İşlem Süresindeki Değişim (Performans Degredasyonu)
-    ax4 = fig.add_subplot(gs[1, 0:2])
-    sns.lineplot(
-        data=df,
-        x="Ses_ID",
-        y="Process Time (s)",
-        hue="Model",
-        marker="o",
-        ax=ax4,
-        palette=palette,
-    )
-    ax4.set_title(
-        "Zamanla Performans Değişimi: İşlem Süresi (Süreç Uzadıkça Degredasyon)",
-        fontweight="bold",
-    )
-    ax4.set_xlabel("İşlenen Ses Sırası (İlerleyiş)")
-    ax4.set_ylabel("İşlem Süresi (sn)")
 
-    # 5. CPU Kullanımı Yük Altında Nasıl Değişiyor
-    ax5 = fig.add_subplot(gs[1, 2])
-    sns.lineplot(
-        data=df,
-        x="Ses_ID",
-        y="CPU Usage (%)",
-        hue="Model",
-        marker="o",
-        ax=ax5,
-        palette=palette,
-    )
-    ax5.set_title("İşlem Boyunca CPU Kullanımı (Yük Altında)", fontweight="bold")
-    ax5.set_xlabel("İşlenen Ses Sırası")
-    ax5.set_ylabel("CPU Kullanımı (%)")
+def draw_charts(rows, summary, path="benchmark_charts.png"):
+    import matplotlib.pyplot as plt
 
-    # 6. VRAM Yük Altında Değişimi
-    ax6 = fig.add_subplot(gs[2, 0:2])
-    sns.lineplot(
-        data=df,
-        x="Ses_ID",
-        y="VRAM Peak (MB)",
-        hue="Model",
-        marker="s",
-        ax=ax6,
-        palette=palette,
-    )
-    ax6.set_title(
-        "Süreç Uzadıkça VRAM (GPU Bellek) Tüketimi Değişimi", fontweight="bold"
-    )
-    ax6.set_xlabel("İşlenen Ses Sırası")
-    ax6.set_ylabel("VRAM Peak (MB)")
-
-    # 7. Bilgi & Tablo Paneli
-    ax7 = fig.add_subplot(gs[2, 2])
-    ax7.axis("off")
-
-    # Matplotlib içine görsel tablo ekleyelim
-    headers = ["Metrik", "Faster Whisper", "Vanilla Whisper"]
-
-    fw_df = df[df["Model"] == "Faster Whisper (Bizim Sistem)"]
-    vw_df = df[df["Model"] == "OpenAI Whisper (Vanilla)"]
-
-    metrics = [
-        (
-            "Ortalama WER",
-            f"{fw_df['WER (%)'].mean():.2f}%",
-            f"{vw_df['WER (%)'].mean():.2f}%" if not vw_df.empty else "-",
-        ),
-        (
-            "Ortalama CER",
-            f"{fw_df['CER (%)'].mean():.2f}%",
-            f"{vw_df['CER (%)'].mean():.2f}%" if not vw_df.empty else "-",
-        ),
-        (
-            "Ortalama Süre",
-            f"{fw_df['Process Time (s)'].mean():.2f}s",
-            f"{vw_df['Process Time (s)'].mean():.2f}s" if not vw_df.empty else "-",
-        ),
-        (
-            "Maks İşlem Süresi",
-            f"{fw_df['Process Time (s)'].max():.2f}s",
-            f"{vw_df['Process Time (s)'].max():.2f}s" if not vw_df.empty else "-",
-        ),
-        (
-            "Ortalama RTF",
-            f"{fw_df['RTF'].mean():.2f}",
-            f"{vw_df['RTF'].mean():.2f}" if not vw_df.empty else "-",
-        ),
-        (
-            "Maks VRAM Peak",
-            f"{fw_df['VRAM Peak (MB)'].max():.0f} MB",
-            f"{vw_df['VRAM Peak (MB)'].max():.0f} MB" if not vw_df.empty else "-",
-        ),
-        (
-            "Ortalama CPU",
-            f"{fw_df['CPU Usage (%)'].mean():.1f}%",
-            f"{vw_df['CPU Usage (%)'].mean():.1f}%" if not vw_df.empty else "-",
-        ),
-        (
-            "Ortalama RAM",
-            f"{fw_df['RAM Usage (MB)'].mean():.0f} MB",
-            f"{vw_df['RAM Usage (MB)'].mean():.0f} MB" if not vw_df.empty else "-",
-        ),
+    plt.rcParams.update({
+        "axes.spines.top": False, "axes.spines.right": False, "axes.edgecolor": "#bbbbbb",
+        "text.color": "#191919", "xtick.color": "#666666", "ytick.color": "#666666",
+        "axes.labelcolor": "#666666", "font.size": 11,
+    })
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8), layout="constrained")
+    names = list(summary)
+    panels = [
+        ("WER (%)", "Kelime hata oranı, WER (%)", "{:.2f}"),
+        ("RTF", "1 saniyelik sesin işlenme süresi, RTF (sn)", "{:.3f}"),
+        ("VRAM (MB)", "GPU bellek kullanımı (MB)", "{:.0f}"),
     ]
+    for ax, (key, title, fmt) in zip(axes.flat, panels):
+        bars = ax.bar(names, [summary[n][key] for n in names], width=0.45,
+                      color=[COLORS[n] for n in names])
+        ax.bar_label(bars, fmt=fmt, padding=4, fontweight="bold")
+        ax.set_title(title, loc="left", fontsize=12)
+        ax.margins(y=0.15)
+        ax.set_yticks([])
+        ax.spines["left"].set_visible(False)
 
-    table = ax7.table(
-        cellText=metrics, colLabels=headers, loc="center", cellLoc="center"
-    )
-    table.auto_set_font_size(False)
-    table.set_fontsize(11)
-    table.scale(1.2, 2.0)
+    ax = axes.flat[3]
+    for name in names:
+        points = [r for r in rows if r["model"] == name]
+        ax.scatter([r["duration_s"] for r in points], [r["process_s"] for r in points],
+                   s=22, color=COLORS[name], edgecolors="white", linewidths=0.5, label=name)
+    ax.set_title("Kayıt uzunluğuna göre işlem süresi", loc="left", fontsize=12)
+    ax.set_xlabel("Kayıt uzunluğu (sn)")
+    ax.set_ylabel("İşlem süresi (sn)")
+    ax.set_ylim(bottom=0)
+    ax.grid(color="#eeeeee")
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False)
 
-    # Tablo hücre stilleri
-    for (row, col), cell in table.get_celld().items():
-        if row == 0:
-            cell.set_text_props(weight="bold", color="white")
-            cell.set_facecolor("#40466e")
-        else:
-            if col == 0:
-                cell.set_text_props(weight="bold")
-                cell.set_facecolor("#f1f1f2")
+    count = summary[names[0]]["Kayıt sayısı"]
+    fig.suptitle(f"FLEURS tr_tr, aynı {count} kayıt, large-v3 float16 (düşük daha iyi)",
+                 fontsize=13, fontweight="bold", x=0.01, ha="left")
+    fig.savefig(path, dpi=160)
 
-    ax7.set_title("Özet Karşılaştırma Raporu (Tablo)", fontweight="bold")
 
-    plt.tight_layout()
-    fig.subplots_adjust(top=0.94)  # Suptitle için üst boşluk
-    plt.savefig("benchmark_charts_detailed.png", dpi=300, bbox_inches="tight")
-    print(
-        "\nGrafikler ve tablo 'benchmark_charts_detailed.png' olarak başarıyla kaydedildi."
-    )
-    print("İşlem tamamlandı!")
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--samples", type=int, help="Kaç kayıt (varsayılan: hepsi)")
+    parser.add_argument("--beam", type=int, default=5)
+    args = parser.parse_args()
+
+    import torch
+    from datasets import Audio, load_dataset
+
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA bulunamadı. PyTorch'un CUDA sürümünü kurun: https://pytorch.org")
+
+    split = f"test[:{args.samples}]" if args.samples else "test"
+    dataset = load_dataset("google/fleurs", "tr_tr", split=split,
+                           cache_dir="./benchmark_cache", trust_remote_code=True)
+    dataset = dataset.cast_column("audio", Audio(sampling_rate=SR))
+
+    rows = []
+    for name, load in ((OURS, load_ours), (VANILLA, load_vanilla)):
+        rows += measure(name, load, dataset, args.beam)
+        gc.collect()  # sıradaki model için belleği boşalt
+        torch.cuda.empty_cache()
+        with open("benchmark_raw_results.csv", "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+
+    summary = {n: summarize([r for r in rows if r["model"] == n]) for n in (OURS, VANILLA)}
+    write_table(summary)
+    draw_charts(rows, summary)
 
 
 if __name__ == "__main__":
-    run_benchmark()
+    main()

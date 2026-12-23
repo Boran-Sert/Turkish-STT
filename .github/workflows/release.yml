@@ -1,0 +1,50 @@
+# main'e her push'ta testleri çalıştırır. Yeni sürüm gerektiren commit varsa PyPI'a yükler.
+#   feat!: ... -> 1.0.0    feat: ... -> 0.1.0    fix: ... -> 0.0.1 artar
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write # sürüm etiketi ve GitHub release
+  id-token: write # PyPI'a token saklamadan yükleme (trusted publishing)
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # sürüm hesabı için tüm commit geçmişi
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Testler
+        run: uv run --with pytest pytest
+
+      - name: Yeni sürümü hesapla
+        id: version
+        run: |
+          semrel() { uvx --from "python-semantic-release>=10,<11" semantic-release version "$1"; }
+          last=$(semrel --print-last-released)
+          next=$(semrel --print)
+          echo "Son sürüm: ${last:-yok}, yeni sürüm: $next"
+          if [ "$next" != "$last" ]; then echo "next=$next" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Paketle ve PyPI'a yükle
+        if: steps.version.outputs.next
+        env:
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ steps.version.outputs.next }}
+        run: |
+          uv build
+          uv publish --trusted-publishing always
+
+      - name: Etiketle ve GitHub release oluştur
+        if: steps.version.outputs.next
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.next }}
+        run: gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes

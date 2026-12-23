@@ -1,6 +1,2 @@
-# ── Core STT Dependencies ──────────────────────────────────────────────────
-faster-whisper>=1.0.0
-numpy>=1.22.0
-sounddevice>=0.4.6
-requests>=2.28.0
-
+# Bağımlılıklar pyproject.toml içindedir
+-e .[cuda]

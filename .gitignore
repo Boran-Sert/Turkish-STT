@@ -8,3 +8,6 @@ __pycache__/
 *.flac
 benchmark_cache/
 *.csv
+.venv/
+dist/
+ses_testi/

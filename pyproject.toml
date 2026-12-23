@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "trstt"
+dynamic = ["version"]  # sürüm git etiketinden gelir, elle yazılmaz
+description = "Türkçe, gerçek zamanlı konuşmadan metne çeviri (faster-whisper tabanlı)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Boran Sert" }]
+keywords = ["turkish", "speech-to-text", "stt", "asr", "whisper", "real-time"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Natural Language :: Turkish",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+dependencies = [
+    "faster-whisper>=1.2.1,<2",
+    "numpy>=1.22.0",
+    "sounddevice>=0.4.6",
+]
+
+[project.optional-dependencies]
+# Windows'ta GPU için CUDA 12 kütüphaneleri (yaklaşık 1,2 GB)
+cuda = [
+    "nvidia-cublas-cu12; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12==9.10.2.21; sys_platform == 'win32'",  # ctranslate2 ile gelen sürüm
+]
+benchmark = [
+    "openai-whisper",
+    "datasets[audio]<4",
+    "jiwer",
+    "num2words",
+    "matplotlib",
+    "nvidia-ml-py",
+]
+
+[project.urls]
+Repository = "https://github.com/Boran-Sert/Turkish-STT"
+
+# Pakete yalnızca kütüphane girsin (ses kayıtları ve test dosyaları girmesin)
+[tool.hatch.build.targets.wheel]
+packages = ["trstt"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/trstt"]
+
+[tool.hatch.version]
+source = "vcs"
+fallback-version = "0.0.0"
+
+# Sürüm kuralı: feat! ilk haneyi, feat ikinciyi, fix üçüncüyü artırır
+[tool.semantic_release]
+allow_zero_version = true
+major_on_zero = true
+
+[tool.semantic_release.commit_parser_options]
+minor_tags = ["feat"]
+patch_tags = ["fix"]
