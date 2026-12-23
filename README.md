@@ -1,4 +1,14 @@
-# trstt
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Boran-Sert/Turkish-STT/main/assets/banner.svg" alt="trstt: Türkçe konuşmayı canlı metne çevirir" width="820">
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/trstt/"><img alt="PyPI sürümü" src="https://img.shields.io/pypi/v/trstt?color=0891b2&label=pypi&cacheSeconds=3600"></a>
+  <img alt="Python 3.10 ve üstü" src="https://img.shields.io/badge/python-3.10%2B-0891b2">
+  <a href="https://github.com/Boran-Sert/Turkish-STT/actions/workflows/release.yml"><img alt="Test ve yayın durumu" src="https://github.com/Boran-Sert/Turkish-STT/actions/workflows/release.yml/badge.svg"></a>
+  <a href="https://github.com/Boran-Sert/Turkish-STT#ölçümler"><img alt="OpenAI Whisper'dan 1,8 kat hızlı" src="https://img.shields.io/badge/h%C4%B1z-Whisper%27dan%201%2C8%20kat-34d399"></a>
+  <a href="https://github.com/Boran-Sert/Turkish-STT/blob/main/LICENSE"><img alt="Lisans: MIT" src="https://img.shields.io/badge/lisans-MIT-34d399"></a>
+</p>
 
 Mikrofondan gelen Türkçe konuşmayı bilgisayarınızda metne çeviren bir Python kütüphanesi. Altında [faster-whisper](https://github.com/SYSTRAN/faster-whisper) ve Whisper large-v3 modeli çalışır. Üzerine konuşurken akan geçici metin, konuşma sonu tespiti, halüsinasyon filtresi ve her sonuç için bir güven durumu ekler.
 
